@@ -1,0 +1,15 @@
+__pycache__/
+*.py[cod]
+*.pyo
+
+.venv/
+venv/
+env/
+
+*.blend1
+*.blend2
+*.blend@
+*.tmp
+
+.vscode/
+.idea/
