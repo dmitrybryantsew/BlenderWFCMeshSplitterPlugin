@@ -475,16 +475,10 @@ class WFC_OT_slice_mesh(Operator):
 
         # Create working copy of the mesh object to operate on
         # This avoids modifying the original object directly with bisect
-        bpy.ops.object.select_all(action='DESELECT')
-        obj.select_set(True)
-        context.view_layer.objects.active = obj
-        bpy.ops.object.duplicate_move(OBJECT_OT_duplicate={"linked": False, "mode": 'TRANSLATION'})
-        temp_obj = context.active_object
+        temp_obj = obj.copy()
+        temp_obj.data = obj.data.copy()
         temp_obj.name = f"{obj.name}_bisect_temp"
-
-        # Link to scene, but not to the final slice_collection yet
-        if temp_obj.name not in context.scene.collection.objects:
-            context.scene.collection.objects.link(temp_obj)
+        context.scene.collection.objects.link(temp_obj)
 
         context.view_layer.objects.active = temp_obj
         bpy.ops.object.mode_set(mode='EDIT')
@@ -607,18 +601,13 @@ class WFC_OT_slice_mesh(Operator):
             bool_cube.scale = cube_step_world * 0.5
             print(f"Created DEBUG_BoolCube: {bool_cube.name} at {bool_cube.location} with scale {bool_cube.scale}")
 
-            # Duplicate original mesh for the boolean operation
-            bpy.ops.object.select_all(action='DESELECT')
-            obj.select_set(True)
-            context.view_layer.objects.active = obj
-            bpy.ops.object.duplicate_move(OBJECT_OT_duplicate={"linked": False, "mode": 'TRANSLATION'})
-            temp_obj = context.active_object  # This is now the duplicated original
+            # Duplicate original mesh for the boolean operation using direct API
+            temp_obj = obj.copy()
+            temp_obj.data = obj.data.copy()
             temp_obj.name = f"DEBUG_TempSliceInput_{x}_{y}_{z}"
             mesh_copy_data = temp_obj.data
+            context.scene.collection.objects.link(temp_obj)
             print(f"Duplicated input to: {temp_obj.name}")
-
-            if temp_obj.name not in context.scene.collection.objects:
-                context.scene.collection.objects.link(temp_obj)
 
             # Apply boolean modifier
             context.view_layer.objects.active = temp_obj
@@ -1161,21 +1150,13 @@ class WFC_OT_slice_mesh_snapped_old(Operator):
             bool_cutter_obj.scale = cutter_cube_dimensions_world * 0.5
             print(f"Created Cutter: {bool_cutter_obj.name}")
 
-            # 2. Duplicate the original object
+            # 2. Duplicate the original object using direct API
             print(f"Preparing to duplicate: '{original_obj_ref.name}'")
-            bpy.ops.object.select_all(action='DESELECT')
-            original_obj_ref.select_set(True)
-            context.view_layer.objects.active = original_obj_ref
-
-            bpy.ops.object.duplicate(linked=False)
-
-            object_to_be_modified = context.active_object
+            object_to_be_modified = original_obj_ref.copy()
+            object_to_be_modified.data = original_obj_ref.data.copy()
             object_to_be_modified.name = f"TempIntersect_{grid_x}_{grid_y}_{grid_z}"
+            context.scene.collection.objects.link(object_to_be_modified)
             print(f"Created duplicate: '{object_to_be_modified.name}'")
-
-            # Ensure duplicate is in the scene
-            if object_to_be_modified.name not in context.scene.collection.objects:
-                context.scene.collection.objects.link(object_to_be_modified)
 
             # 3. Apply Boolean to the duplicate
             bpy.ops.object.select_all(action='DESELECT')
@@ -1586,6 +1567,7 @@ class WFC_OT_slice_mesh_snapped(Operator):
 
     def _build_spatial_index(self):
         """Build a spatial index for faster intersection queries"""
+        self._bvh = BVHTree.FromBMesh(self._cached_bmesh)
         # Simple spatial hash - divide space into larger chunks
         self._spatial_hash = {}
         hash_cell_size = max(self._cell_dim_x, self._cell_dim_y, self._cell_dim_z) * 2
@@ -1660,7 +1642,15 @@ class WFC_OT_slice_mesh_snapped(Operator):
                     break
 
             if not bbox_intersects:
-                return None  # No geometry in this cell
+                # Check if cell center is completely inside the mesh volume
+                ray_dir = Vector((0.0, 0.0, 1.0))
+                hit_loc, hit_normal, hit_idx, hit_dist = self._bvh.ray_cast(cell_center_world, ray_dir)
+                is_inside = False
+                if hit_loc is not None and hit_normal.dot(ray_dir) > 0:
+                    is_inside = True
+
+                if not is_inside:
+                    return None  # No geometry in this cell and not inside
 
         # Fall back to the original boolean method for reliability
         return self._create_boolean_component_for_snapped_grid(
@@ -1674,6 +1664,7 @@ class WFC_OT_slice_mesh_snapped(Operator):
             self._cached_bmesh.free()
             self._cached_bmesh = None
         self._spatial_hash = None
+        self._bvh = None
 
     def _create_boolean_component_for_snapped_grid(self, context,
                                                    original_obj_name_to_duplicate,
@@ -1715,60 +1706,13 @@ class WFC_OT_slice_mesh_snapped(Operator):
             bool_cutter_obj.scale = cutter_cube_dimensions_world * 0.5
             print(f"Created Cutter: {bool_cutter_obj.name}")
 
-            # 2. Duplicate the original object - IMPORTANT: Don't select the original!
+            # 2. Duplicate the original object using direct API
             print(f"Preparing to duplicate: '{original_obj_ref.name}'")
-
-            # CRITICAL FIX: Ensure original object is deselected and not active before duplication
-            bpy.ops.object.select_all(action='DESELECT')
-
-            # Temporarily unlock the original object for duplication only
-            original_was_hidden = original_obj_ref.hide_select
-            original_obj_ref.hide_select = False
-
-            # Select and activate ONLY the original object
-            original_obj_ref.select_set(True)
-            context.view_layer.objects.active = original_obj_ref
-
-            # Ensure the original object is properly selected and active
-            bpy.context.view_layer.update()
-
-            if context.active_object != original_obj_ref:
-                print(f"ERROR: Failed to set original object as active. Active: {context.active_object}")
-                original_obj_ref.hide_select = original_was_hidden  # Restore lock state
-                self._restore_context(context, func_call_initial_active, func_call_initial_selection,
-                                      func_call_initial_mode)
-                return None
-
-            # Perform duplication
-            bpy.ops.object.duplicate(linked=False)
-            object_to_be_modified = context.active_object
-
-            # CRITICAL: Immediately restore the lock on the original object
-            original_obj_ref.hide_select = original_was_hidden
-
-            # Verify we have a different object
-            if object_to_be_modified == original_obj_ref:
-                print(f"ERROR: Duplicate operation failed - same object returned")
-                self._restore_context(context, func_call_initial_active, func_call_initial_selection,
-                                      func_call_initial_mode)
-                return None
-
+            object_to_be_modified = original_obj_ref.copy()
+            object_to_be_modified.data = original_obj_ref.data.copy()
             object_to_be_modified.name = f"TempIntersect_{grid_x}_{grid_y}_{grid_z}"
+            context.scene.collection.objects.link(object_to_be_modified)
             print(f"Created duplicate: '{object_to_be_modified.name}' (Original: {original_obj_ref.name})")
-
-            # Verify original object still exists
-            if original_obj_name_to_duplicate not in bpy.data.objects:
-                print(
-                    f"CRITICAL ERROR: Original object '{original_obj_name_to_duplicate}' disappeared after duplication!")
-                if object_to_be_modified and object_to_be_modified.name in bpy.data.objects:
-                    bpy.data.objects.remove(object_to_be_modified, do_unlink=True)
-                self._restore_context(context, func_call_initial_active, func_call_initial_selection,
-                                      func_call_initial_mode)
-                return None
-
-            # Ensure duplicate is in the scene
-            if object_to_be_modified.name not in context.scene.collection.objects:
-                context.scene.collection.objects.link(object_to_be_modified)
 
             # 3. Apply Boolean to the duplicate (NOT the original)
             bpy.ops.object.select_all(action='DESELECT')
@@ -2095,16 +2039,11 @@ class WFC_OT_slice_mesh_snapped_blocking(Operator):
             bool_cutter_obj.name = f"Cutter_{grid_x}_{grid_y}_{grid_z}"
             bool_cutter_obj.scale = cutter_cube_dimensions_world * 0.5
 
-            # 2. Duplicate the Original Input Mesh
-            bpy.ops.object.select_all(action='DESELECT')
-            original_input_obj.select_set(True)
-            context.view_layer.objects.active = original_input_obj
-            bpy.ops.object.duplicate_move(OBJECT_OT_duplicate={"linked": False, "mode": 'TRANSLATION'})
-            duplicated_input_obj = context.active_object
+            # 2. Duplicate the Original Input Mesh using direct API
+            duplicated_input_obj = original_input_obj.copy()
+            duplicated_input_obj.data = original_input_obj.data.copy()
             duplicated_input_obj.name = f"TempIntersect_{grid_x}_{grid_y}_{grid_z}"
-
-            if duplicated_input_obj.name not in context.scene.collection.objects:  # Ensure linked for ops
-                context.scene.collection.objects.link(duplicated_input_obj)
+            context.scene.collection.objects.link(duplicated_input_obj)
 
             # 3. Apply Boolean INTERSECT Modifier
             context.view_layer.objects.active = duplicated_input_obj
@@ -2539,19 +2478,11 @@ class WFC_OT_slice_mesh_snapped_clearMesh(Operator):
             bool_cutter_obj.name = f"Cutter_{grid_x}_{grid_y}_{grid_z}"
             bool_cutter_obj.scale = adjusted_dimensions * 0.5
 
-            # 2. Create a clean duplicate
-            bpy.ops.object.select_all(action='DESELECT')
-            passed_original_obj.select_set(True)
-            context.view_layer.objects.active = passed_original_obj
-
-            # Use linked=False to ensure a complete copy
-            bpy.ops.object.duplicate(linked=False)
-            object_to_be_modified = context.active_object
+            # 2. Create a clean duplicate using direct API
+            object_to_be_modified = passed_original_obj.copy()
+            object_to_be_modified.data = passed_original_obj.data.copy()
             object_to_be_modified.name = f"TempIntersect_{grid_x}_{grid_y}_{grid_z}"
-
-            # Ensure duplicate is properly linked
-            if object_to_be_modified.name not in context.scene.collection.objects:
-                context.scene.collection.objects.link(object_to_be_modified)
+            context.scene.collection.objects.link(object_to_be_modified)
 
             # 3. Apply Boolean with multiple solver attempts
             bpy.ops.object.select_all(action='DESELECT')
